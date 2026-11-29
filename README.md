@@ -81,7 +81,7 @@ Garantías de diseño:
 | `parser::primary_block` | Bloque primario RFC 9171 (arreglo de 8–11 elementos) y formato mapa heredado; `ParsedBundleHeader::rfc_array` distingue ambos. |
 | `parser::extension_blocks` | Bloques canónicos (Payload=1, Previous Node=6, Bundle Age=7, Hop Count=10) y validación de edad/saltos. |
 | `processor::state_machine` | Política RFC 9171: expiración, longitud de lifetime, Bundle Age, Hop Count, flags de borrado, payload único y último. |
-| `processor::fragmentation` | `ReassemblySlot` (rangos y duplicados) y `AduReassembler`: reensamblado end-to-end del ADU a partir de fragmentos BPv7 reales, con identidad por bundle, orden arbitrario y solapamientos fusionados. |
+| `processor::fragmentation` | `ReassemblySlot` (rangos y duplicados) y `AduReassembler`: reensamblado end-to-end del ADU a partir de fragmentos BPv7 reales, con identidad por bundle, orden arbitrario y solapamientos fusionados. `ingest_bundle()` valida y reensambla; `ingest_payload()` admite payload ya desencriptado por BCB. |
 | `processor::pipeline` | `IngestionPipeline`: validación → reensamblado → selector de intervalos o grafo CGR multi-salto → cola estática de bundles completos → WAL. Un fragmento completo se entrega al aplicación (`StoreLocal`), nunca se reenvía como bundle. Decisiones: `ForwardNextHop`, `StoreLocal`, `StoredPendingForward`, `PersistedToWal`, `DropBackpressure`. |
 | `routing::interval_tree` | Selector de un salto `CgrIntervalTree<const CAP>` con búsqueda EAT; solapamientos prefieren la ventana activa más larga. |
 | `routing::cgr` | `ContactGraph<const CONTACTS, const NODES>`: CGR estático multi-salto sin asignaciones, Dijkstra dependiente del tiempo, espera de contactos futuros, rutas alternativas y selección de primer salto por EAT. |
@@ -137,15 +137,15 @@ assert_eq!(result.status, ProcessStatus::Accepted);
 ### Verificación
 
 ```fish
-cargo test --lib                  # 120 tests unitarios
+cargo test --lib                  # 121 tests unitarios
 cargo test --bins                 # binarios (1 test en dtn-cli)
 cargo test                        # integración (7) + doctests (15)
-cargo +nightly miri test --lib    # provenance / data races (120 tests)
+cargo +nightly miri test --lib    # provenance / data races (121 tests)
 cargo bench --no-run              # compila todos los benchmarks
 cargo doc --no-deps               # Documentación sin warnings
 ```
 
-> Verificado en esta revisión: `cargo test` pasa con 120 tests unitarios,
+> Verificado en esta revisión: `cargo test` pasa con 121 tests unitarios,
 > 7 tests de integración (2 caos + 1 estrés + 4 topología multi-nodo) y 15
 > doctests, con **0 errores y 0 warnings**. La trazabilidad completa y los gates
 > de hardware pendientes están en [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
@@ -226,9 +226,28 @@ pruebas de radiación.
 - `DirectWal::append` rechaza registros mayores que una página en lugar de
   dividirlos: evita anunciar como durables registros parcialmente escritos.
 
+### Lo que no se puede demostrar con el hardware actual (1× ESP32)
+
+Aunque `dtn-core` esté en TRL 5 de software y el firmware
+[`../dtn-esp32-node`](../dtn-esp32-node) ya use `AduReassembler`, `ContactGraph`
+y BIB→BCB, con una sola placa no se pueden cerrar:
+
+- **Topología física 3+ nodos:** `emu/testbed_topology.sh` es un smoke test UDP
+  de 3 procesos en host, no una cadena forwarding entre ESP32.
+- **Multi-salto real y LoRa:** no hay radios SX1262 ni segundos/terceros nodos.
+- **Interoperabilidad binaria** con `dtn7-rs` / `ION-DTN`: sin binarios ni
+  capturas de otra pila DTN.
+- **Métricas de la revisión migrada:** el firmware compila, pero todavía hay
+  que flashear y medir SRAM, consumo, latencia BCB/ADU/CGR y tamaño de imagen.
+- **Gestión de claves real:** BCB usa claves/IV de demostración; no hay KMS ni
+  rotación.
+- **Calidad espacial:** watchdog/FDIR, boot A/B, FRAM/ECC, inyección SEU y TVAC.
+- **Vuelo:** globo/CubeSat, planes desde TLE, calificación ECSS/NASA, EMC/EMI y
+  *flight heritage*.
+
 ### Hoja de ruta de madurez tecnológica (TRL 4 -> TRL 9)
 
-Estado actual: **TRL 5 en software** (integración verificada en host con topología UDP de 3 nodos, reensamblado ADU, CGR multi-salto, BCB+BIB y replay de WAL). El **cierre formal de TRL 5 sigue pendiente** porque no hay topología física 3+ ESP32/LoRa ni interoperabilidad binaria con `dtn7-rs`/`ION-DTN`; ver [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
+Estado actual: **TRL 5 en software** (integración verificada en host con topología UDP de 3 nodos, reensamblado ADU, CGR multi-salto, BCB+BIB y replay de WAL). El firmware `dtn-esp32-node` ya ha migrado a esas APIs. El **cierre formal de TRL 5 sigue pendiente** porque no hay topología física 3+ ESP32/LoRa ni interoperabilidad binaria con `dtn7-rs`/`ION-DTN`; ver [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
 
 - [x] **TRL 4 — Validación de componentes en laboratorio:** Parser BPv7 (RFC 9171), BPSec BIB-HMAC-SHA2 (RFC 9172/9173), anillo WAL de 16 sectores con *read-back*, Stop-and-Wait ARQ sobre COBS y pruebas en hardware (`139,312 B`, `752 us`).
 - [x] **TRL 5 (software) — Subsistema integrado:** Reensamblado multi-fragmento end-to-end, CGR multi-salto, BCB-AES-GCM con KAT RFC 9173 A.2, BIB→BCB en el acceptor, store-and-forward de 3 nodos en host y replay de WAL. Prueba: `cargo test --test multinode_topology` (cadena 1→2→3) y `bash emu/testbed_topology.sh` (smoke test de ingesta en 3 procesos).
@@ -307,7 +326,7 @@ RFC 9171) for bare-metal and `no_std` embedded systems. Design guarantees:
 | `parser::primary_block` | RFC 9171 primary block (8–11 element array) plus legacy map format; `ParsedBundleHeader::rfc_array` distinguishes them. |
 | `parser::extension_blocks` | Canonical blocks (Payload=1, Previous Node=6, Bundle Age=7, Hop Count=10) and age/hop validation. |
 | `processor::state_machine` | RFC 9171 policy: expiry, lifetime, Bundle Age, Hop Count, deletion flags, single/last payload. |
-| `processor::fragmentation` | `ReassemblySlot` (ranges/duplicates) and `AduReassembler`: end-to-end ADU reconstruction from real BPv7 fragments, bundle identity, arbitrary order and merged overlaps. |
+| `processor::fragmentation` | `ReassemblySlot` (ranges/duplicates) and `AduReassembler`: end-to-end ADU reconstruction from real BPv7 fragments, bundle identity, arbitrary order and merged overlaps. `ingest_bundle()` validates and reassembles; `ingest_payload()` accepts BCB-decrypted payload. |
 | `processor::pipeline` | `IngestionPipeline`: validate → reassemble → interval selector or multi-hop CGR graph → static complete-bundle queue → WAL. A completed fragment is delivered to the application (`StoreLocal`), never forwarded as a loose fragment. Decisions: `ForwardNextHop`, `StoreLocal`, `StoredPendingForward`, `PersistedToWal`, `DropBackpressure`. |
 | `routing::interval_tree` | Single-hop `CgrIntervalTree<const CAP>` selector with EAT lookup; overlaps prefer the longest remaining window. |
 | `routing::cgr` | `ContactGraph<const CONTACTS, const NODES>`: allocation-free static multi-hop CGR, time-dependent Dijkstra, future-contact waiting, alternate paths and EAT first-hop selection. |
@@ -363,15 +382,15 @@ assert_eq!(result.status, ProcessStatus::Accepted);
 ### Verification
 
 ```fish
-cargo test --lib                  # 120 unit tests
+cargo test --lib                  # 121 unit tests
 cargo test --bins                 # binaries (1 test in dtn-cli)
 cargo test                        # integration (7) + doctests (15)
-cargo +nightly miri test --lib    # provenance / data races (120 tests)
+cargo +nightly miri test --lib    # provenance / data races (121 tests)
 cargo bench --no-run              # compile all benchmarks
 cargo doc --no-deps               # docs without warnings
 ```
 
-> Verified in this revision: `cargo test` passes with 120 unit tests,
+> Verified in this revision: `cargo test` passes with 121 unit tests,
 > 7 integration tests (2 chaos + 1 stress + 4 multi-node topology) and 15
 > doctests, with **0 errors and 0 warnings**. Full traceability and the pending
 > hardware gates are in [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
@@ -448,9 +467,28 @@ practice; it is not a certification or radiation-test equivalence.
 - `DirectWal::append` rejects records larger than one page instead of splitting
   them, so a partially written record is never reported as durable.
 
+### What cannot be demonstrated with the current hardware (1× ESP32)
+
+Even though `dtn-core` is TRL 5 in software and the
+[`../dtn-esp32-node`](../dtn-esp32-node) firmware now uses `AduReassembler`,
+`ContactGraph` and BIB→BCB, a single board cannot close:
+
+- **Physical 3+ node topology:** `emu/testbed_topology.sh` is a 3-process UDP
+  host smoke test, not a forwarding chain between ESP32 boards.
+- **Real multi-hop and LoRa:** no SX1262 radios and no second/third node.
+- **Binary interoperability** with `dtn7-rs` / `ION-DTN`: no binaries or captures
+  from another DTN stack.
+- **Metrics for the migrated revision:** the firmware compiles but still needs
+  flashing and measurement of SRAM, power, BCB/ADU/CGR latency and image size.
+- **Real key management:** BCB uses demo keys/IVs; no KMS or rotation.
+- **Space-grade robustness:** watchdog/FDIR, A/B boot, FRAM/ECC, SEU injection
+  and TVAC.
+- **Flight:** balloon/CubeSat, TLE-driven plans, ECSS/NASA qualification,
+  EMC/EMI and flight heritage.
+
 ### Technology Readiness Roadmap (TRL 4 -> TRL 9)
 
-Current status: **TRL 5 in software** (host-integrated subsystem verified with a 3-node UDP topology, ADU reassembly, multi-hop CGR, BCB+BIB and WAL replay). **Formal TRL 5 closure is still pending**: no physical 3+ ESP32/LoRa topology and no binary interoperability with `dtn7-rs`/`ION-DTN`; see [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
+Current status: **TRL 5 in software** (host-integrated subsystem verified with a 3-node UDP topology, ADU reassembly, multi-hop CGR, BCB+BIB and WAL replay). The `dtn-esp32-node` firmware has migrated to those APIs. **Formal TRL 5 closure is still pending**: no physical 3+ ESP32/LoRa topology and no binary interoperability with `dtn7-rs`/`ION-DTN`; see [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
 
 - [x] **TRL 4 — Component validation in laboratory:** BPv7 parser (RFC 9171), BPSec BIB-HMAC-SHA2 (RFC 9172/9173), 16-sector WAL ring with read-back, Stop-and-Wait ARQ over COBS and hardware verification (`139,312 B`, `752 us`).
 - [x] **TRL 5 (software) — Integrated subsystem:** End-to-end multi-fragment reassembly, multi-hop CGR, BCB-AES-GCM with RFC 9173 A.2 KAT, BIB→BCB at the acceptor, 3-node host store-and-forward and WAL replay. Evidence: `cargo test --test multinode_topology` (1→2→3 chain) and `bash emu/testbed_topology.sh` (3-process ingestion/WAL smoke test).

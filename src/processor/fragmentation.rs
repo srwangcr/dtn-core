@@ -377,6 +377,17 @@ impl<const SLOTS: usize, const BUF_SIZE: usize, const MAX_RANGES: usize>
             total_len,
         };
 
+        self.ingest_payload(key, header.fragment_offset.unwrap_or(0), payload)
+    }
+
+    /// Feeds already-decrypted fragment payload into the ADU table.
+    ///
+    /// `key` must come from a validated primary block, `offset` is the fragment
+    /// offset and `data` is the (plaintext) application-data slice. Unlike
+    /// [`Self::ingest_bundle`], this entry point does not parse a bundle, so an
+    /// acceptor applying BPSec BCB can decrypt first and then reassemble
+    /// plaintext without ever exposing ciphertext to the application.
+    pub fn ingest_payload(&mut self, key: AduKey, offset: u64, data: &[u8]) -> DtnResult<AduStatus> {
         let mut index = None;
         for (i, slot) in self.slots.iter().enumerate() {
             if slot.is_active() && slot.key() == key {
@@ -397,8 +408,7 @@ impl<const SLOTS: usize, const BUF_SIZE: usize, const MAX_RANGES: usize>
             }
         };
         let slot = &mut self.slots[index];
-        let offset = header.fragment_offset.unwrap_or(0);
-        let complete = slot.insert(key, offset, payload)?;
+        let complete = slot.insert(key, offset, data)?;
         if complete {
             Ok(AduStatus::Complete { slot: index })
         } else {
@@ -509,6 +519,25 @@ mod tests {
         assert_eq!(&adu[..10], b"helloworld");
         table.clear();
         assert!(!table.slots[0].is_active());
+    }
+
+    #[test]
+    fn reassembles_already_decrypted_payload() {
+        // Entry point used by acceptors that apply BCB before ADU reassembly:
+        // the key comes from the validated primary block, `data` is plaintext.
+        let key = AduKey { source_node: 1, creation_ts: 7, creation_seq: 2, total_len: 10 };
+        let mut table = AduReassembler::<2, 32, 4>::new();
+        assert_eq!(
+            table.ingest_payload(key, 5, b"world"),
+            Ok(AduStatus::Incomplete { slot: 0, covered: 5, total: 10 })
+        );
+        assert_eq!(
+            table.ingest_payload(key, 0, b"hello"),
+            Ok(AduStatus::Complete { slot: 0 })
+        );
+        let mut adu = [0u8; 32];
+        assert_eq!(table.take(0, &mut adu), Ok(10));
+        assert_eq!(&adu[..10], b"helloworld");
     }
 
     #[test]

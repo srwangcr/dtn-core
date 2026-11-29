@@ -26,7 +26,7 @@ Comandos ejecutados desde la raíz de `dtn-core` con Rust 1.80. Resultado:
 
 ```fish
 cargo test --all-targets          # lib + bins + integración + benches + ejemplos
-cargo test                        # 120 unitarios, 1 test de CLI, 2 caos, 4 topología, 1 estrés, 15 doctests
+cargo test                        # 121 unitarios, 1 test de CLI, 2 caos, 4 topología, 1 estrés, 15 doctests
 cargo doc --no-deps               # documentación
 cargo build --release --target riscv32imc-unknown-none-elf --features rv32-sim --example rv32_sim
 cargo run --example esp32_node    # perfil de SRAM en host
@@ -60,9 +60,10 @@ La API pública y los errores `Copy` se mantuvieron: `no_std`, sin heap, buffers
 |-----------------|----------------|-----------|--------|
 | Confidencialidad BPSec | `src/bpsec/bcb.rs` (BCB tipo 12, contexto 2, RFC 9173 §4) | KAT A.2 + tests de manipulación | Cerrado en software |
 | Integridad BPSec | `src/bpsec.rs` (BIB tipo 11, contexto 1, RFC 9173 §3) | Tests RFC 9173 + pipeline gate | Cerrado |
-| Reensamblado multi-fragmento end-to-end | `AduReassembler`, `AduReassemblySlot` | Tests de solapamiento/ADU y test de integración | Cerrado en software |
+| Reensamblado multi-fragmento end-to-end | `AduReassembler`, `AduReassemblySlot`, `ingest_payload()` para payload ya desencriptado | Tests de solapamiento/ADU, `reassembles_already_decrypted_payload` y test de integración | Cerrado en software |
 | No reenviar fragmentos incompletos | `IngestionPipeline` devuelve `PendingReassembly` / `StoreLocal` | Test de pipeline con 3 fragmentos | Cerrado |
 | CGR multi-salto | `src/routing/cgr.rs` | 5 tests (EAT, alternativas, volumen, capacidad) | Cerrado en software |
+| Firmware alineado con el motor | `../dtn-esp32-node`: `AduReassembler`, `ContactGraph`, `verify_bib_then_decrypt`, `StoreLocal` sin WAL | `cargo +esp check/build --bin dtn-esp32-node` y con `--features stress-test`: 0 errores/0 warnings | Cerrado en compilación; abierto en silicio (pendiente de flashear y medir) |
 | Store-and-forward multi-nodo | `tests/multinode_topology.rs` (cadena 1→2→3 en proceso); `emu/testbed_topology.sh` solo verifica ingesta/WAL en 3 procesos | 3 nodos host + WAL en destino | Cerrado en host |
 | Replay de WAL en arranque | `src/storage/wal.rs::scan_forwarding_wal_ring`, invocado en el arranque de `src/bin/dtnd.rs` | Tests `ring_scan_locates_active_slot_and_replays_across_wrap` y `ring_replay_recovers_exact_76_and_88_byte_bundles_with_hop_42` | Cerrado en host (scanner); el reinicio real del daemon no está automatizado |
 | Topología física 3+ ESP32 / LoRa SX1262 | — | Requiere 3 placas + 2 radios | **Abierto** |
@@ -92,7 +93,7 @@ La API pública y los errores `Copy` se mantuvieron: `no_std`, sin heap, buffers
      con una pila que los exija hay que ampliar el perfil o negociar un perfil
      común (documentar el perfil en el capture).
 3. **Evidencia actualizada.** Regenerar `evidence/dtn-core/*.png` con las
-   cifras reales (120/7/15); la captura actual muestra 26 tests y está obsoleta.
+   cifras reales (121/7/15); la captura actual muestra 26 tests y está obsoleta.
 
 ## 5. Plan TRL 6 → 9
 
