@@ -9,7 +9,7 @@
 //! ```
 //!
 //! The only supported context is RFC 9173
-//! [`SECURITY_CONTEXT_BIB_HMAC_SHA2`] = 1 with SHA variant 5 (HMAC 256/256).
+//! [`crate::bpsec::SECURITY_CONTEXT_BIB_HMAC_SHA2`] = 1 with SHA variant 5 (HMAC 256/256).
 //! There is no invented CRC-32C security context. The ASB carries exactly one
 //! target (the payload block, number 1), one parameter pair for the SHA variant
 //! and one for the RFC 9173 integrity scope flags, and one 32-byte MAC result.
@@ -19,7 +19,7 @@
 //! scope flags, followed (when the primary-block flag is set) by the canonical
 //! primary block, followed by the canonical CBOR byte string of the payload
 //! block's block-type-specific data. This profile uses `Scope Flags = 1`
-//! ([`BIB_SCOPE_PRIMARY_BLOCK`] = `0x01`, Primary + Payload); the target block's
+//! ([`crate::bpsec::BIB_SCOPE_PRIMARY_BLOCK`] = `0x01`, Primary + Payload); the target block's
 //! own header is **not** part of the current scope, only its data. Example IPPT
 //! for scope 0 and payload
 //! `h'526561647920746f2067656e657261746520612033322d62797465207061796c6f6164'`
@@ -48,6 +48,10 @@
 //!     Ok(BibStatus::Verified { context: 1 })
 //! ));
 //! ```
+
+/// RFC 9173 `BCB-AES-GCM` confidentiality context (feature `bcb`).
+#[cfg(feature = "bcb")]
+pub mod bcb;
 
 use crate::error::{DtnError, DtnResult};
 use crate::parser::cbor::{decode_array_header, decode_byte_string, decode_unsigned};
@@ -493,10 +497,13 @@ impl BibVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "bpsec")]
     use crate::parser::primary_block::parse_primary_block;
 
+    #[cfg(feature = "bpsec")]
     const KEY: [u8; 32] = [0x42; 32];
 
+    #[cfg(feature = "bpsec")]
     fn unsigned_bundle() -> [u8; 32] {
         [
             0x9f, 0x88, 0x07, 0x00, 0x00,
@@ -506,6 +513,7 @@ mod tests {
         ]
     }
 
+    #[cfg(feature = "bpsec")]
     fn signed_bundle(scope: BibScope) -> ([u8; 160], usize) {
         let signer = BibSigner::new(KEY, scope);
         let mut out = [0u8; 160];
@@ -513,6 +521,7 @@ mod tests {
         (out, len)
     }
 
+    #[cfg(feature = "bpsec")]
     fn verify(raw: &[u8], verifier: &BibVerifier) -> DtnResult<BibStatus> {
         let header = parse_primary_block(raw).unwrap();
         let (_, payload) = find_payload_block(raw, header.raw.len()).unwrap();

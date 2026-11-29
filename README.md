@@ -81,15 +81,17 @@ Garantías de diseño:
 | `parser::primary_block` | Bloque primario RFC 9171 (arreglo de 8–11 elementos) y formato mapa heredado; `ParsedBundleHeader::rfc_array` distingue ambos. |
 | `parser::extension_blocks` | Bloques canónicos (Payload=1, Previous Node=6, Bundle Age=7, Hop Count=10) y validación de edad/saltos. |
 | `processor::state_machine` | Política RFC 9171: expiración, longitud de lifetime, Bundle Age, Hop Count, flags de borrado, payload único y último. |
-| `processor::fragmentation` | **Experimental**: `ReassemblySlot<const BUF_SIZE, const MAX_FRAGMENTS>` gestiona rangos y solapamientos parciales (orden arbitrario), pero no reconstruye el ADU multi-fragmento end-to-end. |
-| `processor::pipeline` | `IngestionPipeline`: validación → reensamblado → selector de intervalos del plan de contactos → cola estática de bundles completos → WAL. Decisiones explícitas: `ForwardNextHop`, `StoredPendingForward`, `PersistedToWal` (incluye `DropNoRoute`), `DropBackpressure`. |
-| `routing::interval_tree` | **Contact Plan Scheduler / Interval Selector**: `CgrIntervalTree<const CAP>` con búsqueda EAT de un salto; solapamientos prefieren la ventana activa más larga. El CGR multi-salto completo es trabajo futuro. |
+| `processor::fragmentation` | `ReassemblySlot` (rangos y duplicados) y `AduReassembler`: reensamblado end-to-end del ADU a partir de fragmentos BPv7 reales, con identidad por bundle, orden arbitrario y solapamientos fusionados. |
+| `processor::pipeline` | `IngestionPipeline`: validación → reensamblado → selector de intervalos o grafo CGR multi-salto → cola estática de bundles completos → WAL. Un fragmento completo se entrega al aplicación (`StoreLocal`), nunca se reenvía como bundle. Decisiones: `ForwardNextHop`, `StoreLocal`, `StoredPendingForward`, `PersistedToWal`, `DropBackpressure`. |
+| `routing::interval_tree` | Selector de un salto `CgrIntervalTree<const CAP>` con búsqueda EAT; solapamientos prefieren la ventana activa más larga. |
+| `routing::cgr` | `ContactGraph<const CONTACTS, const NODES>`: CGR estático multi-salto sin asignaciones, Dijkstra dependiente del tiempo, espera de contactos futuros, rutas alternativas y selección de primer salto por EAT. |
 | `storage::ring_buffer` | `LockFreeRingBuffer<const SIZE>` SPSC alineado a 64 bytes. |
 | `storage::outbound` | `OutboundBundleQueue<SLOTS, MAX_BUNDLE_SIZE>`: cola estática con frame `[next_hop u64 LE | len u16 LE | bundle BPv7 completo]`; entradas `pending` invisibles hasta `mark_last_persisted()`. |
 | `storage::crc32c` | CRC32C (Castagnoli) sin tabla, por chunks (integridad del WAL, no BPSec). |
 | `storage::wal` | `DirectWal<const PAGES>`: 1 registro por página de 4096 B, `WalEnvelope` de 28 B con magic `b"WE\x01"`, `bundle_uid` de 128 bits y estados `Pending` / `Delivered` / `PendingRoute`; `append_record()`, `append_bundle()`, tombstones compactos, `scan_wal_ring()` y `scan_forwarding_wal_ring()` (anillo de 16 sectores con un solo buffer de 4 KiB, descarta registros sin envelope). |
 | `storage::disk_sink` | `DiskBlockStore<const MAX_PAGES>` y `recover()` sobre el WAL en disco. |
 | `bpsec` | BIB tipo 11 con ASB RFC 9172 y RFC 9173 `BIB-HMAC-SHA2=1` (SHA variant 5, HMAC 256/256); IPPT §3.7, `attach()` / `verify()` sin `alloc` y feature `bpsec`. |
+| `bpsec::bcb` | BCB tipo 12 con `BCB-AES-GCM` (RFC 9173 §4): A128GCM/A256GCM, tag de 128 bits, scopes 0x00/0x01, vector oficial Appendix A.2, `attach()` / `decrypt()` sin `alloc` y feature `bcb`. `verify_bib_then_decrypt()` encadena BIB→BCB en el acceptor. |
 | `cla::udp` | `UdpFrameBuffer<const MAX_FRAME_SIZE>` sin heap. |
 | `cla::serial` | `SerialFraming<const RX, const TX>` con COBS (`0x00` delimitador) para UART/RS-485. |
 | `cla::reliable` | `ReliableSerialCla` sobre COBS: cabecera `[tipo|seq u16]`, Stop-and-Wait ARQ con timeout inyectado, `QueueFull` si hay trama en vuelo, ACK/NACK diferido (`commit_rx_ack()` / `reject_rx_nack()`), `max_retries` y `reset_transport()` que preserva la ventana de secuencias. |
@@ -102,10 +104,12 @@ flowchart LR
     UDP[UDP / UART CLA] --> F[COBS / frame buffer]
     ARQ[ReliableSerialCla<br/>Stop-and-Wait ACK/NACK] --> F
     F --> CBOR[Parser CBOR zero-copy]
-    CBOR --> BIB{BPSec BIB-HMAC-SHA2<br/>RFC 9172 ASB / RFC 9173 §3.7<br/>Scope Flags = 1}
-    BIB -->|invalido| DROP[Descartado antes de encolar]
+    CBOR --> BCB{BPSec BCB-AES-GCM<br/>RFC 9173 §4 / vector A.2}
+    BCB -->|tag invalido| DROP[Descartado antes de encolar]
+    BCB -->|valido| BIB{BPSec BIB-HMAC-SHA2<br/>RFC 9172 ASB / RFC 9173 §3.7<br/>Scope Flags = 1}
+    BIB -->|invalido| DROP
     BIB -->|valido| SM[State machine RFC 9171]
-    SM --> R[Reassembly / Contact Plan Scheduler<br/>Interval Selector]
+    SM --> R[Reensamblado ADU / Interval Selector<br/>o ContactGraph CGR multi-salto]
     R -->|con contacto| Q[OutboundBundleQueue<br/>bundle BPv7 completo + next_hop]
     R -->|sin contacto / cola llena| WAL
     Q --> WAL[WAL: WalEnvelope 28 B<br/>bundle_uid 128 bit + CRC32C]
@@ -133,13 +137,18 @@ assert_eq!(result.status, ProcessStatus::Accepted);
 ### Verificación
 
 ```fish
-cargo test --lib                  # 109 tests unitarios
-cargo test --bins                 # binarios
-cargo test                        # integración (2) + doctests (13)
-cargo +nightly miri test --lib    # provenance / data races (109 tests)
+cargo test --lib                  # 120 tests unitarios
+cargo test --bins                 # binarios (1 test en dtn-cli)
+cargo test                        # integración (7) + doctests (15)
+cargo +nightly miri test --lib    # provenance / data races (120 tests)
 cargo bench --no-run              # compila todos los benchmarks
 cargo doc --no-deps               # Documentación sin warnings
 ```
+
+> Verificado en esta revisión: `cargo test` pasa con 120 tests unitarios,
+> 7 tests de integración (2 caos + 1 estrés + 4 topología multi-nodo) y 15
+> doctests, con **0 errores y 0 warnings**. La trazabilidad completa y los gates
+> de hardware pendientes están en [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
 
 Para benchmarks de rendimiento:
 
@@ -177,7 +186,7 @@ Para firmware real en ESP32:
 También se incluye el firmware RV32 de ejemplo:
 
 ```fish
-cargo build --release --target riscv32imc-unknown-none-elf --example rv32_sim
+cargo build --release --target riscv32imc-unknown-none-elf --features rv32-sim --example rv32_sim
 ```
 
 ### Inyección de caos
@@ -195,16 +204,18 @@ pruebas de radiación.
 
 ### Limitaciones y roadmap
 
-- BPSec BIB implementado con RFC 9172 ASB y RFC 9173 `BIB-HMAC-SHA2=1`
-  (HMAC 256/256) con `Scope Flags = 1` (Primary + Payload); la cabecera del
-  bloque objetivo no entra en el scope actual. BCB, otros SHA variants y
-  contextos adicionales quedan para una iteración futura. El CRC32C del WAL
-  **no** es un contexto BPSec.
-- El reensamblado de fragmentos es **experimental**: hay gestión de rangos,
-  pero no reconstrucción multi-fragmento end-to-end del ADU.
-- El módulo de contactos es un *Contact Plan Scheduler / Interval Selector* de
-  un salto. El CGR multi-salto completo (grafo, rutas alternativas y
-  planificación de contactos futuros) es trabajo futuro.
+- BPSec: BIB (RFC 9172/9173 §3) y BCB-AES-GCM (RFC 9173 §4, vectores A.2)
+  implementados. El BCB cubre un objetivo (payload), A128GCM/A256GCM, tag de
+  128 bits y scopes 0x00/0x01; **no** soporta `AES Key Wrap` (parámetro 3),
+  multi-target ni intercambio de claves. Las claves/IV se aprovisionan por
+  política local, permitido por RFC 9173 §4.5. El CRC32C del WAL **no** es un
+  contexto BPSec.
+- Reensamblado end-to-end implementado (`AduReassembler`): fusiona
+  solapamientos y acepta orden arbitrario; un ADU completo se entrega a la
+  aplicación (`StoreLocal`) y nunca se reenvía como un fragmento suelto.
+- CGR multi-salto implementado sobre un plan de contactos estático con EAT y
+  rutas alternativas. El plan dinámico derivado de TLE y la recarga atómica en
+  vuelo siguen siendo trabajo futuro (TRL 7).
 - El ACK de recepción es explícito: el firmware debe llamar a
   `commit_rx_ack()` solo después de aceptar el bundle y verificar la página
   Flash. Llamarlo antes anuncia durabilidad no comprobada.
@@ -217,10 +228,11 @@ pruebas de radiación.
 
 ### Hoja de ruta de madurez tecnológica (TRL 4 -> TRL 9)
 
-Estado actual: **TRL 4** (motor `no_std`, persistencia transaccional y enlace confiable validados en silicio real sobre ESP32-WROOM-32).
+Estado actual: **TRL 5 en software** (integración verificada en host con topología UDP de 3 nodos, reensamblado ADU, CGR multi-salto, BCB+BIB y replay de WAL). El **cierre formal de TRL 5 sigue pendiente** porque no hay topología física 3+ ESP32/LoRa ni interoperabilidad binaria con `dtn7-rs`/`ION-DTN`; ver [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
 
 - [x] **TRL 4 — Validación de componentes en laboratorio:** Parser BPv7 (RFC 9171), BPSec BIB-HMAC-SHA2 (RFC 9172/9173), anillo WAL de 16 sectores con *read-back*, Stop-and-Wait ARQ sobre COBS y pruebas en hardware (`139,312 B`, `752 us`).
-- [ ] **TRL 5 — Subsistema integrado en entorno relevante:** Topología multi-nodo física (3+ nodos por UART2 / LoRa SX1262), interoperabilidad binaria con `dtn7-rs`/`ION-DTN`, reensamblado multi-fragmento end-to-end, CGR multi-salto y confidencialidad BPSec (BCB-AES-GCM).
+- [x] **TRL 5 (software) — Subsistema integrado:** Reensamblado multi-fragmento end-to-end, CGR multi-salto, BCB-AES-GCM con KAT RFC 9173 A.2, BIB→BCB en el acceptor, store-and-forward de 3 nodos en host y replay de WAL. Prueba: `cargo test --test multinode_topology` (cadena 1→2→3) y `bash emu/testbed_topology.sh` (smoke test de ingesta en 3 procesos).
+- [ ] **TRL 5 (cierre formal) — Entorno relevante:** Topología multi-nodo **física** (3+ ESP32 por UART2 / LoRa SX1262) e interoperabilidad binaria con `dtn7-rs`/`ION-DTN`. Gate abierto: solo se dispone de ESP32, sin radios SX1262 ni binarios de interop.
 - [ ] **TRL 6 — Prototipo demostrado en entorno relevante:** Portabilidad a MCU con ECC/FRAM o RISC-V tolerante a radiación (NOEL-V/LEON3), Watchdog/FDIR con particiones A/B, pruebas térmicas/vacío (TVAC) e inyección de fallos SEU en memoria.
 - [ ] **TRL 7 — Demostración de prototipo en entorno espacial:** Integración en plataforma CubeSat/PocketQube o globo estratosférico (`> 30 km`) con carga dinámica de planes de contacto desde TLE orbitales.
 - [ ] **TRL 8 — Sistema calificado para vuelo:** Cierre de calificación (ECSS-E-ST-40C / NASA-STD-8739.8), ensayos EMC/EMI con radio espacial definitiva y pruebas *End-to-End* en FlatSat/Flight Model.
@@ -295,15 +307,17 @@ RFC 9171) for bare-metal and `no_std` embedded systems. Design guarantees:
 | `parser::primary_block` | RFC 9171 primary block (8–11 element array) plus legacy map format; `ParsedBundleHeader::rfc_array` distinguishes them. |
 | `parser::extension_blocks` | Canonical blocks (Payload=1, Previous Node=6, Bundle Age=7, Hop Count=10) and age/hop validation. |
 | `processor::state_machine` | RFC 9171 policy: expiry, lifetime, Bundle Age, Hop Count, deletion flags, single/last payload. |
-| `processor::fragmentation` | **Experimental**: `ReassemblySlot<const BUF_SIZE, const MAX_FRAGMENTS>` manages ranges and partial overlaps (arbitrary order), but has no end-to-end multi-fragment ADU reconstruction. |
-| `processor::pipeline` | `IngestionPipeline`: validate → reassemble → contact-plan interval selector → static complete-bundle queue → WAL. Explicit decisions: `ForwardNextHop`, `StoredPendingForward`, `PersistedToWal` (including `DropNoRoute`), `DropBackpressure`. |
-| `routing::interval_tree` | **Contact Plan Scheduler / Interval Selector**: `CgrIntervalTree<const CAP>` with single-hop EAT lookup; overlaps prefer the longest remaining window. Full multi-hop CGR is future work. |
+| `processor::fragmentation` | `ReassemblySlot` (ranges/duplicates) and `AduReassembler`: end-to-end ADU reconstruction from real BPv7 fragments, bundle identity, arbitrary order and merged overlaps. |
+| `processor::pipeline` | `IngestionPipeline`: validate → reassemble → interval selector or multi-hop CGR graph → static complete-bundle queue → WAL. A completed fragment is delivered to the application (`StoreLocal`), never forwarded as a loose fragment. Decisions: `ForwardNextHop`, `StoreLocal`, `StoredPendingForward`, `PersistedToWal`, `DropBackpressure`. |
+| `routing::interval_tree` | Single-hop `CgrIntervalTree<const CAP>` selector with EAT lookup; overlaps prefer the longest remaining window. |
+| `routing::cgr` | `ContactGraph<const CONTACTS, const NODES>`: allocation-free static multi-hop CGR, time-dependent Dijkstra, future-contact waiting, alternate paths and EAT first-hop selection. |
 | `storage::ring_buffer` | `LockFreeRingBuffer<const SIZE>` SPSC, 64-byte aligned. |
 | `storage::outbound` | `OutboundBundleQueue<SLOTS, MAX_BUNDLE_SIZE>`: static FIFO with frame `[next_hop u64 LE | len u16 LE | complete BPv7 bundle]`; pending entries are hidden until `mark_last_persisted()`. |
 | `storage::crc32c` | Table-free CRC32C (Castagnoli), chunked (WAL integrity, not BPSec). |
 | `storage::wal` | `DirectWal<const PAGES>`: one record per 4096-byte page, 28-byte `WalEnvelope` with `b"WE\x01"` magic, 128-bit `bundle_uid` and `Pending` / `Delivered` / `PendingRoute` states; `append_record()`, `append_bundle()`, compact tombstones, `scan_wal_ring()` and `scan_forwarding_wal_ring()` (16-sector ring with a single 4 KiB buffer, rejects records without an envelope). |
 | `storage::disk_sink` | `DiskBlockStore<const MAX_PAGES>` and WAL `recover()` on disk. |
 | `bpsec` | BIB type 11 with RFC 9172 ASB and RFC 9173 `BIB-HMAC-SHA2=1` (SHA variant 5, HMAC 256/256); §3.7 IPPT, allocation-free `attach()` / `verify()` behind the `bpsec` feature. |
+| `bpsec::bcb` | BCB type 12 with `BCB-AES-GCM` (RFC 9173 §4): A128GCM/A256GCM, 128-bit tag, scopes 0x00/0x01, official Appendix A.2 vector, allocation-free `attach()` / `decrypt()` behind feature `bcb`. `verify_bib_then_decrypt()` chains BIB→BCB at the acceptor. |
 | `cla::udp` | `UdpFrameBuffer<const MAX_FRAME_SIZE>` without heap. |
 | `cla::serial` | `SerialFraming<const RX, const TX>` with COBS (`0x00` delimiter) for UART/RS-485. |
 | `cla::reliable` | `ReliableSerialCla` over COBS: `[type|seq u16]` header, Stop-and-Wait ARQ with injected timeout, `QueueFull` on in-flight frame, deferred ACK/NACK (`commit_rx_ack()` / `reject_rx_nack()`), `max_retries` and `reset_transport()` which preserves the sequence window. |
@@ -316,10 +330,12 @@ flowchart LR
     UDP[UDP / UART CLA] --> F[COBS / frame buffer]
     ARQ[ReliableSerialCla<br/>Stop-and-Wait ACK/NACK] --> F
     F --> CBOR[Zero-copy CBOR parser]
-    CBOR --> BIB{BPSec BIB-HMAC-SHA2<br/>RFC 9172 ASB / RFC 9173 §3.7<br/>Scope Flags = 1}
-    BIB -->|invalid| DROP[Dropped before enqueue]
+    CBOR --> BCB{BPSec BCB-AES-GCM<br/>RFC 9173 §4 / vector A.2}
+    BCB -->|bad tag| DROP[Dropped before enqueue]
+    BCB -->|valid| BIB{BPSec BIB-HMAC-SHA2<br/>RFC 9172 ASB / RFC 9173 §3.7<br/>Scope Flags = 1}
+    BIB -->|invalid| DROP
     BIB -->|valid| SM[RFC 9171 state machine]
-    SM --> R[Reassembly / Contact Plan Scheduler<br/>Interval Selector]
+    SM --> R[ADU reassembly / interval selector<br/>or multi-hop CGR ContactGraph]
     R -->|contact available| Q[OutboundBundleQueue<br/>complete BPv7 + next_hop]
     R -->|no contact / full queue| WAL
     Q --> WAL[WAL: 28-byte WalEnvelope<br/>128-bit bundle_uid + CRC32C]
@@ -347,18 +363,18 @@ assert_eq!(result.status, ProcessStatus::Accepted);
 ### Verification
 
 ```fish
-cargo test --lib                  # 109 unit tests
-cargo test --bins                 # binaries
-cargo test                        # integration (2) + 13 doctests
-cargo +nightly miri test --lib    # provenance / data races (109 tests)
+cargo test --lib                  # 120 unit tests
+cargo test --bins                 # binaries (1 test in dtn-cli)
+cargo test                        # integration (7) + doctests (15)
+cargo +nightly miri test --lib    # provenance / data races (120 tests)
 cargo bench --no-run              # compile all benchmarks
 cargo doc --no-deps               # docs without warnings
 ```
 
-> Verified in this revision: `cargo test` passes with 109 unit tests, 2
-> integration tests and 13 doctests, with **0 errors and 0 warnings**. The ESP32
-> checks listed in [`../dtn-esp32-node/README.md`](../dtn-esp32-node/README.md)
-> also finish with 0 warnings.
+> Verified in this revision: `cargo test` passes with 120 unit tests,
+> 7 integration tests (2 chaos + 1 stress + 4 multi-node topology) and 15
+> doctests, with **0 errors and 0 warnings**. Full traceability and the pending
+> hardware gates are in [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
 
 For performance benchmarks:
 
@@ -395,7 +411,7 @@ For real ESP32 firmware:
 An RV32 bare-metal example is also included:
 
 ```fish
-cargo build --release --target riscv32imc-unknown-none-elf --example rv32_sim
+cargo build --release --target riscv32imc-unknown-none-elf --features rv32-sim --example rv32_sim
 ```
 
 ### Chaos injection
@@ -412,15 +428,17 @@ practice; it is not a certification or radiation-test equivalence.
 
 ### Limitations and roadmap
 
-- BPSec BIB is implemented with RFC 9172 ASB and RFC 9173 `BIB-HMAC-SHA2=1`
-  (HMAC 256/256) with `Scope Flags = 1` (Primary + Payload); the target block
-  header is not part of the current scope. BCB, other SHA variants and
-  additional contexts are future work. WAL CRC32C is **not** a BPSec context.
-- Fragment reassembly is **experimental**: range management is implemented, but
-  there is no end-to-end multi-fragment ADU reconstruction.
-- The contact module is a single-hop *Contact Plan Scheduler / Interval
-  Selector*. Full multi-hop CGR (graph search, alternate paths and future
-  contact scheduling) is future work.
+- BPSec: BIB (RFC 9172/9173 §3) and BCB-AES-GCM (RFC 9173 §4, Appendix A.2
+  vector) are implemented. BCB supports one target (payload), A128GCM/A256GCM,
+  a 128-bit tag and scopes 0x00/0x01; **no** AES Key Wrap (parameter 3),
+  multi-target support or key exchange. Keys/IVs come from local policy, which
+  RFC 9173 §4.5 permits. WAL CRC32C is **not** a BPSec context.
+- End-to-end reassembly is implemented (`AduReassembler`): overlaps are merged
+  and arbitrary order is accepted; a complete ADU is handed to the application
+  (`StoreLocal`) and never forwarded as a loose fragment.
+- Multi-hop CGR is implemented over a static contact plan with EAT and alternate
+  paths. TLE-derived dynamic plans and atomic in-flight reload remain future
+  work (TRL 7).
 - RX ACK is explicit: the firmware must call `commit_rx_ack()` only after the
   bundle is accepted and the Flash page is verified. Calling it earlier would
   announce unverified durability.
@@ -432,10 +450,11 @@ practice; it is not a certification or radiation-test equivalence.
 
 ### Technology Readiness Roadmap (TRL 4 -> TRL 9)
 
-Current status: **TRL 4** (`no_std` engine, transactional persistence and reliable link validated on physical ESP32-WROOM-32 silicon).
+Current status: **TRL 5 in software** (host-integrated subsystem verified with a 3-node UDP topology, ADU reassembly, multi-hop CGR, BCB+BIB and WAL replay). **Formal TRL 5 closure is still pending**: no physical 3+ ESP32/LoRa topology and no binary interoperability with `dtn7-rs`/`ION-DTN`; see [`docs/TRL_EVIDENCE_PLAN.md`](docs/TRL_EVIDENCE_PLAN.md).
 
 - [x] **TRL 4 — Component validation in laboratory:** BPv7 parser (RFC 9171), BPSec BIB-HMAC-SHA2 (RFC 9172/9173), 16-sector WAL ring with read-back, Stop-and-Wait ARQ over COBS and hardware verification (`139,312 B`, `752 us`).
-- [ ] **TRL 5 — Integrated subsystem in relevant environment:** Physical multi-node topology (3+ nodes over UART2 / LoRa SX1262), wire interoperability with `dtn7-rs`/`ION-DTN`, end-to-end multi-fragment reassembly, multi-hop CGR and BPSec confidentiality (BCB-AES-GCM).
+- [x] **TRL 5 (software) — Integrated subsystem:** End-to-end multi-fragment reassembly, multi-hop CGR, BCB-AES-GCM with RFC 9173 A.2 KAT, BIB→BCB at the acceptor, 3-node host store-and-forward and WAL replay. Evidence: `cargo test --test multinode_topology` (1→2→3 chain) and `bash emu/testbed_topology.sh` (3-process ingestion/WAL smoke test).
+- [ ] **TRL 5 (formal closure) — Relevant environment:** **Physical** multi-node topology (3+ ESP32 over UART2 / LoRa SX1262) and binary interoperability with `dtn7-rs`/`ION-DTN`. Open gate: only ESP32 boards are available; no SX1262 radios or interop binaries.
 - [ ] **TRL 6 — Prototype demonstration in relevant environment:** Port to ECC/FRAM MCU or radiation-tolerant RISC-V (NOEL-V/LEON3), hardware Watchdog/FDIR with A/B partitions, thermal-vacuum (TVAC) testing and SEU memory fault injection.
 - [ ] **TRL 7 — System prototype demonstration in space environment:** Integration into CubeSat/PocketQube platform or stratospheric balloon (`> 30 km`) with dynamic TLE-driven contact plans.
 - [ ] **TRL 8 — Flight-qualified system:** Flight software qualification (ECSS-E-ST-40C / NASA-STD-8739.8), EMC/EMI testing with flight transceiver and FlatSat/Flight Model end-to-end verification.

@@ -56,7 +56,7 @@ pub mod cla;
 pub mod parser;
 /// Bundle processing, state machine, fragmentation and ingestion pipeline.
 pub mod processor;
-/// Static Contact Plan Scheduler / Interval Selector (single-hop EAT lookup; full multi-hop CGR is future work).
+/// Contact-plan routing: single-hop interval selector and multi-hop CGR graph.
 pub mod routing;
 /// Lock-free queue, write-ahead log and disk sink with CRC32C recovery.
 pub mod storage;

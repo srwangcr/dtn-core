@@ -15,7 +15,7 @@
 //! [`crate::storage::disk_sink::DiskBlockStore::recover`] discard the first
 //! invalid page and everything after it, returning only the consistent prefix.
 //!
-//! DTN forwarding records use a fixed 28-byte [`WalEnvelope`] in front of the
+//! DTN forwarding records use a fixed 28-byte [`crate::storage::wal::WalEnvelope`] in front of the
 //! raw bundle:
 //!
 //! ```text
@@ -69,11 +69,11 @@ pub const WAL_PAGE_HEADER_LEN: usize = 24;
 /// Maximum number of payload bytes stored in one WAL page.
 pub const WAL_PAYLOAD_CAPACITY: usize = PAGE_SIZE - WAL_PAGE_HEADER_LEN;
 
-/// Size of the fixed [`WalEnvelope`] prefix in a DTN WAL record.
+/// Size of the fixed [`crate::storage::wal::WalEnvelope`] prefix in a DTN WAL record.
 pub const WAL_ENVELOPE_LEN: usize = 28;
 /// Size of the 128-bit canonical BPv7 bundle identifier.
 pub const BUNDLE_UID_LEN: usize = 16;
-/// Magic + version stored in bytes `1..4` of every [`WalEnvelope`] (`b"WE\x01"`).
+/// Magic + version stored in bytes `1..4` of every [`crate::storage::wal::WalEnvelope`] (`b"WE\x01"`).
 ///
 /// These bytes cannot appear at that offset in a valid CBOR BPv7 bundle, so a
 /// record without them is a legacy/raw/corrupt record and must be discarded by
@@ -417,7 +417,7 @@ where
     report
 }
 
-/// Scans the ring and visits **only** records with a valid [`WalEnvelope`].
+/// Scans the ring and visits **only** records with a valid [`crate::storage::wal::WalEnvelope`].
 ///
 /// This is the replay entry point for forwarding records. A CRC-valid page
 /// whose payload lacks [`WAL_ENVELOPE_MAGIC`] or carries an unknown state is
@@ -533,7 +533,7 @@ impl<const PAGES: usize> DirectWal<PAGES> {
     ///
     /// This is the storage-level primitive (tests, disk sink). Forwarding
     /// records must use [`Self::append_record`] / [`Self::append_bundle`], which
-    /// prepend the 28-byte [`WalEnvelope`]; a raw record is rejected by
+    /// prepend the 28-byte [`crate::storage::wal::WalEnvelope`]; a raw record is rejected by
     /// [`scan_forwarding_wal_ring`] on replay.
     ///
     /// Returns the payload length on success. Fails with [`DtnError::WalFull`]

@@ -4,7 +4,7 @@
 //!
 //! | Offset | Size | Field |
 //! |--------|------|-------|
-//! | 0 | 1 | [`FRAME_TYPE_DATA`] = `0x01`, [`FRAME_TYPE_ACK`] = `0x02`, [`FRAME_TYPE_NACK`] = `0x03` |
+//! | 0 | 1 | [`crate::cla::reliable::FRAME_TYPE_DATA`] = `0x01`, [`crate::cla::reliable::FRAME_TYPE_ACK`] = `0x02`, [`crate::cla::reliable::FRAME_TYPE_NACK`] = `0x03` |
 //! | 1 | 2 | Sequence identifier, big endian (`u16`, wrapping) |
 //! | 3 | N | Payload (a BPv7 bundle or a forwarded ADU) |
 //!
@@ -12,14 +12,14 @@
 //! monotonically increasing `u64` tick (microseconds on the ESP32 firmware), so
 //! the state machine needs neither `std::time` nor an RTOS timer service. A
 //! timeout or a NACK triggers retransmission from a caller-owned copy of the
-//! payload; after `max_retries` failures the link enters [`ArqState::Failed`]
+//! payload; after `max_retries` failures the link enters [`crate::cla::reliable::ArqState::Failed`]
 //! and the upper layer can keep the bundle in the WAL.
 //!
 //! **ACKs are never automatic.** A `Data` frame only creates a
-//! [`PendingCommit`]; the upper layer must call [`ReliableSerialCla::commit_rx_ack`]
+//! [`crate::cla::reliable::PendingCommit`]; the upper layer must call [`crate::cla::reliable::ReliableSerialCla::commit_rx_ack`]
 //! after it has accepted the bundle *and* verified its Flash/WAL write
 //! (`erase -> write -> read-back -> CRC32C`). If BPSec or persistence fails it
-//! calls [`ReliableSerialCla::reject_rx_nack`] instead. Only out-of-window
+//! calls [`crate::cla::reliable::ReliableSerialCla::reject_rx_nack`] instead. Only out-of-window
 //! frames are NACKed immediately, because they were never accepted.
 //!
 //! ```
@@ -71,7 +71,7 @@ pub enum ArqState {
 /// A data frame has been decoded but **no ACK has been sent yet**.
 ///
 /// The upper layer must verify BPSec and persisted Flash contents, then call
-/// [`ReliableSerialCla::commit_rx_ack`] (or [`ReliableSerialCla::reject_rx_nack`]
+/// [`crate::cla::reliable::ReliableSerialCla::commit_rx_ack`] (or [`crate::cla::reliable::ReliableSerialCla::reject_rx_nack`]
 /// on failure). The borrow returned by [`ReliableSerialCla::rx_payload`] is only
 /// valid until the next `push_byte`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +214,7 @@ impl<const RX: usize, const TX: usize, const PAYLOAD: usize>
     /// Returns `true` when a retransmission was prepared; the caller then
     /// writes [`Self::encoded_frame`] to the UART. Returns `false` when the
     /// timeout has not elapsed, no frame is in flight, or the retry budget was
-    /// exhausted (in which case the state becomes [`ArqState::Failed`]).
+    /// exhausted (in which case the state becomes [`crate::cla::reliable::ArqState::Failed`]).
     pub fn on_tick(&mut self, now: u64) -> bool {
         if self.state != ArqState::AwaitingAck {
             return false;

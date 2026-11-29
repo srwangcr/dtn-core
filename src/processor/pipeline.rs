@@ -7,7 +7,7 @@
 //! Forwarded bundles keep their **complete raw BPv7 bytes** and `next_hop`
 //! together in one frame (never an 8-byte node ID in an unrelated byte ring).
 //! Enqueued entries start as *pending*: the caller must call
-//! [`OutboundBundleQueue::mark_last_persisted`] only after Flash verification
+//! [`crate::storage::outbound::OutboundBundleQueue::mark_last_persisted`] only after Flash verification
 //! before the transmitter may see the bundle.
 //!
 //! ```
@@ -38,7 +38,7 @@
 use crate::parser::primary_block::ParsedBundleHeader;
 use crate::processor::fragmentation::ReassemblySlot;
 use crate::processor::state_machine::{BundleProcessor, ProcessStatus};
-use crate::routing::interval_tree::CgrIntervalTree;
+use crate::routing::interval_tree::{CgrIntervalTree, ContactInterval};
 use crate::storage::outbound::OutboundBundleQueue;
 use crate::storage::wal::{DirectWal, WAL_NEXT_HOP_NONE, WAL_STATE_PENDING_ROUTE};
 use crate::telemetry::metrics::SystemMetrics;
@@ -189,7 +189,14 @@ impl IngestionPipeline {
                 None => fragment.len() as u64,
             };
             match slot.insert_fragment(offset, total_len, fragment) {
-                Ok(true) => {}
+                Ok(true) => {
+                    // The last fragment is NOT a routable bundle: the ADU lives
+                    // in `slot.payload_buffer[..total_len]`. Forwarding this
+                    // fragment would deliver only a piece of the application
+                    // data. Hand the completed ADU to the local application
+                    // instead; the caller reads/clears the slot.
+                    return RouteDecision::StoreLocal;
+                }
                 Ok(false) => return RouteDecision::PendingReassembly,
                 Err(_) => {
                     if let Some(m) = metrics {
@@ -260,6 +267,61 @@ impl IngestionPipeline {
         }
         decision
     }
+    /// Ingests a bundle using the multi-hop contact graph instead of the
+    /// single-hop interval selector.
+    ///
+    /// The bundle size (including headers) is converted to bits and offered to
+    /// [`crate::routing::cgr::ContactGraph::route`]; the selected first hop becomes the only contact
+    /// of a temporary one-entry interval tree, so the transactional queue/WAL
+    /// behaviour is identical to [`Self::ingest_and_route_with_security`].
+    /// With no usable route, the bundle follows the normal `DropNoRoute` path
+    /// into the WAL for later re-evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_and_route_cgr<
+        const CONTACTS: usize,
+        const NODES: usize,
+        const OUT_SLOTS: usize,
+        const MAX_BUNDLE_SIZE: usize,
+        const REASSEMBLY_BUF: usize,
+        const WAL_PAGES: usize,
+    >(
+        raw_bytes: &[u8],
+        current_ts: u64,
+        graph: &crate::routing::cgr::ContactGraph<CONTACTS, NODES>,
+        source_node: u32,
+        destination_node: u32,
+        outbound: &mut OutboundBundleQueue<OUT_SLOTS, MAX_BUNDLE_SIZE>,
+        reassembly_slot: Option<&mut ReassemblySlot<REASSEMBLY_BUF>>,
+        wal: Option<&mut DirectWal<WAL_PAGES>>,
+        metrics: Option<&SystemMetrics>,
+        security: Option<&crate::bpsec::BibVerifier>,
+    ) -> RouteDecision {
+        let volume_bits = (raw_bytes.len() as u64).saturating_mul(8);
+        let mut router = CgrIntervalTree::<1>::new();
+        if let Some(route) = graph.route(source_node, destination_node, current_ts, volume_bits) {
+            let _ = router.insert(ContactInterval::new(
+                route.arrival_time,
+                u64::MAX,
+                route.next_hop,
+            ));
+        }
+        Self::ingest_and_route_with_security::<
+            1,
+            OUT_SLOTS,
+            MAX_BUNDLE_SIZE,
+            REASSEMBLY_BUF,
+            WAL_PAGES,
+        >(
+            raw_bytes,
+            current_ts,
+            &router,
+            outbound,
+            reassembly_slot,
+            wal,
+            metrics,
+            security,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -281,7 +343,7 @@ mod tests {
 
     fn legacy_bundle() -> &'static [u8] {
         &[
-            0xa6, 0x01, 0x07, 0x02, 0x03, 0x04, 0x64, b'd', b'e', b's', b't',
+            0xa6, 0x01, 0x07, 0x02, 0x00, 0x04, 0x64, b'd', b'e', b's', b't',
             0x05, 0x63, b's', b'r', b'c', 0x06, 0x82, 0x19, 0x04, 0xd2, 0x01,
             0x07, 0x19, 0x0e, 0x10, 0x85, 0x01, 0x01, 0x00, 0x00, 0x45,
             b'h', b'e', b'l', b'l', b'o',
@@ -392,6 +454,36 @@ mod tests {
         );
         assert_eq!(slot.bytes_received, 4);
         assert_eq!(&slot.payload_buffer[2..6], b"5678");
+
+        let head = [
+            0x9f, 0x8a, 0x07, 0x01, 0x00,
+            0x82, 0x01, 0x00, 0x82, 0x01, 0x00, 0x82, 0x01, 0x00,
+            0x82, 0x00, 0x01, 0x19, 0xea, 0x60,
+            0x00, 0x08,
+            0x85, 0x01, 0x01, 0x00, 0x00, 0x42, b'1', b'2', 0xff,
+        ];
+        assert_eq!(
+            IngestionPipeline::ingest_and_route::<4, 4, 128, 32, 2>(
+                &head, 1500, &router, &mut outbound, Some(&mut slot), None, None,
+            ),
+            RouteDecision::PendingReassembly
+        );
+        let tail = [
+            0x9f, 0x8a, 0x07, 0x01, 0x00,
+            0x82, 0x01, 0x00, 0x82, 0x01, 0x00, 0x82, 0x01, 0x00,
+            0x82, 0x00, 0x01, 0x19, 0xea, 0x60,
+            0x06, 0x08,
+            0x85, 0x01, 0x01, 0x00, 0x00, 0x42, b'9', b'0', 0xff,
+        ];
+        assert_eq!(
+            IngestionPipeline::ingest_and_route::<4, 4, 128, 32, 2>(
+                &tail, 1500, &router, &mut outbound, Some(&mut slot), None, None,
+            ),
+            RouteDecision::StoreLocal
+        );
+        assert_eq!(&slot.payload_buffer[..8], b"12567890");
+        // The last fragment must never be forwarded as a routable bundle.
+        assert!(outbound.is_empty());
     }
 
     #[cfg(feature = "bpsec")]

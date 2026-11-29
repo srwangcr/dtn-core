@@ -4,6 +4,8 @@
 #[cfg(target_arch = "riscv32")]
 use core::panic::PanicInfo;
 #[cfg(target_arch = "riscv32")]
+use dtn_core::error::DtnError;
+#[cfg(target_arch = "riscv32")]
 use dtn_core::parser::extension_block::{parse_canonical_block, BlockType};
 #[cfg(target_arch = "riscv32")]
 use dtn_core::parser::primary_block::parse_primary_block;
@@ -124,30 +126,8 @@ fn report_metrics(metrics: &SystemMetrics) {
 }
 
 #[cfg(target_arch = "riscv32")]
-fn is_incomplete_error(error: &str) -> bool {
-    matches!(
-        error,
-        "empty buffer"
-            | "buffer empty"
-            | "empty"
-            | "truncated cbor"
-            | "short buf for u8"
-            | "short buf for u16"
-            | "short buf for u32"
-            | "short buf for u64"
-            | "short for u8 len"
-            | "short for u16 len"
-            | "short for u32 len"
-            | "short for u64 len"
-            | "slice len"
-            | "string extends past buffer"
-            | "unexpected end while reading map key"
-            | "unexpected end while reading map value"
-            | "unexpected end in array ts_sec"
-            | "unexpected end in array ts_seq"
-            | "unexpected end skipping array extra"
-            | "truncated block specific data"
-    )
+fn is_incomplete_error(error: DtnError) -> bool {
+    matches!(error, DtnError::BufferEmpty | DtnError::Truncated)
 }
 
 #[cfg(target_arch = "riscv32")]
@@ -155,7 +135,7 @@ fn inspect_frame(frame: &[u8], metrics: &SystemMetrics) -> FrameProgress {
     let primary = match parse_primary_block(frame) {
         Ok(primary) => primary,
         Err(error) if is_incomplete_error(error) => return FrameProgress::NeedMore,
-        Err(error) => return FrameProgress::Malformed(error),
+        Err(error) => return FrameProgress::Malformed(error.as_str()),
     };
 
     let mut cursor = primary.raw.len();
@@ -170,11 +150,17 @@ fn inspect_frame(frame: &[u8], metrics: &SystemMetrics) -> FrameProgress {
                         ProcessStatus::RejectedMalformed => {
                             FrameProgress::Malformed("bundle rejected by processor")
                         }
+                        ProcessStatus::BundleAgeExceeded => {
+                            FrameProgress::Malformed("bundle age exceeded")
+                        }
+                        ProcessStatus::HopLimitExceeded => {
+                            FrameProgress::Malformed("hop limit exceeded")
+                        }
                     };
                 }
             }
             Err(error) if is_incomplete_error(error) => return FrameProgress::NeedMore,
-            Err(error) => return FrameProgress::Malformed(error),
+            Err(error) => return FrameProgress::Malformed(error.as_str()),
         }
     }
 

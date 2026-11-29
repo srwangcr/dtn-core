@@ -12,7 +12,7 @@ if test $status -ne 0
 end
 
 echo "\n[2/4] Corriendo Benchmark Multi-hilo de SPSC RingBuffer (Release)..."
-cargo run --release --bench spsc_bench
+cargo bench --bench spsc_bench
 if test $status -ne 0
     echo "❌ Error ejecutando benchmark."
     exit 1

@@ -41,6 +41,8 @@ pub enum DtnError {
     AlreadyComplete,
     /// The fixed fragment-range table of a reassembly slot is exhausted.
     FragmentTableFull,
+    /// An ADU was requested before every byte of the fragment had arrived.
+    ReassemblyIncomplete,
     /// A hop-count block reached or exceeded its hop limit.
     HopLimitExceeded,
     /// A hop-count block is malformed (`count > limit` or out of `u8` range).
@@ -65,6 +67,14 @@ pub enum DtnError {
     InvalidBib,
     /// The BPSec BIB result does not match the recomputed MAC.
     BibVerificationFailed,
+    /// A required BPSec Block Confidentiality Block was not present.
+    MissingBcb,
+    /// The BPSec BCB is malformed, duplicated or uses an unsupported profile.
+    InvalidBcb,
+    /// The BCB authentication tag did not match the decrypted plaintext.
+    BcbDecryptionFailed,
+    /// The contact graph has no usable route to the requested destination.
+    NoRoute,
     /// A bounded queue or a single in-flight ARQ slot has no capacity left.
     QueueFull,
     /// A control frame was requested without a data frame awaiting commit.
@@ -96,6 +106,7 @@ impl DtnError {
             Self::LengthMismatch => "fragment total length mismatch",
             Self::AlreadyComplete => "reassembly slot already complete",
             Self::FragmentTableFull => "fragment range table full",
+            Self::ReassemblyIncomplete => "ADU reassembly is not complete",
             Self::HopLimitExceeded => "hop limit exceeded",
             Self::InvalidHopCount => "invalid hop count block",
             Self::BundleAgeExceeded => "bundle age exceeded",
@@ -108,6 +119,10 @@ impl DtnError {
             Self::MissingBib => "required BPSec BIB is missing",
             Self::InvalidBib => "malformed or duplicated BPSec BIB",
             Self::BibVerificationFailed => "BPSec BIB integrity verification failed",
+            Self::MissingBcb => "required BPSec BCB is missing",
+            Self::InvalidBcb => "malformed or unsupported BPSec BCB",
+            Self::BcbDecryptionFailed => "BPSec BCB authentication tag verification failed",
+            Self::NoRoute => "no route in the contact graph",
             Self::QueueFull => "bounded queue / in-flight ARQ slot is full",
             Self::NoPendingCommit => "no received frame is awaiting commit",
             Self::NoPendingPersist => "no outbound entry is awaiting verified persistence",

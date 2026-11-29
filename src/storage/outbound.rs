@@ -7,25 +7,25 @@
 //! ```
 //!
 //! The header and bundle bytes are stored in parallel const-sized arrays so
-//! that no const-generic arithmetic is needed. [`OutboundBundleQueue::copy_front`]
-//! materialises the exact byte-frame above, and [`OutboundBundleQueue::front_parts`]
+//! that no const-generic arithmetic is needed. [`crate::storage::outbound::OutboundBundleQueue::copy_front`]
+//! materialises the exact byte-frame above, and [`crate::storage::outbound::OutboundBundleQueue::front_parts`]
 //! borrows `(next_hop, bundle)` without copying.
 //!
 //! # Transactional visibility
 //!
 //! A freshly enqueued entry is **not visible to the transmitter**. It starts
-//! with `persisted = false`; [`OutboundBundleQueue::front_parts`] returns
+//! with `persisted = false`; [`crate::storage::outbound::OutboundBundleQueue::front_parts`] returns
 //! `None` while the head is unpersisted. The firmware calls
-//! [`OutboundBundleQueue::mark_last_persisted`] only after the Flash page has
+//! [`crate::storage::outbound::OutboundBundleQueue::mark_last_persisted`] only after the Flash page has
 //! passed `erase -> write -> read_back -> scan_pages` validation. If persistence
-//! fails, [`OutboundBundleQueue::discard_last_pending`] removes the pending tail
+//! fails, [`crate::storage::outbound::OutboundBundleQueue::discard_last_pending`] removes the pending tail
 //! without exposing it. This makes `Validated -> Persisted -> OutboundQueue`
 //! a strict ordering instead of a best-effort hint.
 //!
-//! At most one entry may be pending, always at the tail; a second [`Self::enqueue`]
-//! is refused with [`DtnError::QueueFull`] until the tail is marked or discarded.
+//! At most one entry may be pending, always at the tail; a second [`crate::storage::outbound::OutboundBundleQueue::enqueue`]
+//! is refused with [`crate::error::DtnError::QueueFull`] until the tail is marked or discarded.
 //! Recovered WAL records are already durable and can be inserted directly with
-//! [`OutboundBundleQueue::enqueue_persisted`].
+//! [`crate::storage::outbound::OutboundBundleQueue::enqueue_persisted`].
 //!
 //! No `alloc`, atomics or dynamic dispatch are used; in the firmware both ends
 //! run in the same super-loop.
@@ -126,7 +126,7 @@ impl<const SLOTS: usize, const MAX_BUNDLE_SIZE: usize>
     ///
     /// The entry is created **pending** and is invisible to
     /// [`Self::front_parts`] until [`Self::mark_last_persisted`] succeeds.
-    /// Returns [`DtnError::QueueFull`] when all slots are occupied or another
+    /// Returns [`crate::error::DtnError::QueueFull`] when all slots are occupied or another
     /// entry is already pending, and [`DtnError::BufferTooSmall`] when the
     /// bundle exceeds the compile-time frame capacity. Neither failure changes
     /// queue state.
